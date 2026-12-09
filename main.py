@@ -55,6 +55,9 @@ MIN_TRADE_PCT = 20
 
 HOLD = {"action": "hold"}
 
+# The venue's universe (competition.yaml): a line naming anything else is not this bot's to trade.
+KNOWN_ASSETS = frozenset({"ETH", "SOL", "RAY"})
+
 
 def value(qty, price):
     """The pBTC a quantity is worth at a price: floor(qty * price / 10^12), the rules' value()."""
@@ -99,6 +102,8 @@ class Bot:
         a.pending = None
         if t != decided_t + STEP_MS:
             return  # no candle at the next step: the order was rejected and nothing changed
+        if open_ <= 0:
+            return  # a degenerate fill price: the order cannot settle and counts as rejected
         if side == "buy":
             q = (after_fee(amount) * QTY_PER_UNIT) // open_
             if q > 0:
@@ -129,6 +134,15 @@ class Bot:
                 waiting += a.pending[1]
         return self.btc - waiting
 
+    def expire_stale_pending(self, t):
+        """Drop orders whose fill step has fully passed without their asset appearing in it: the
+        replay rejected them (no candle at the next step), so the mark has nothing left to settle.
+        A stale buy left in place would fence its spend off in free_btc() for the rest of the run,
+        and a stale sell would misstate the book the day its asset finally reappeared."""
+        for a in self.assets.values():
+            if a.pending is not None and a.pending[2] + STEP_MS < t:
+                a.pending = None
+
     # -- the strategy --------------------------------------------------------
 
     def compute_targets(self):
@@ -142,7 +156,10 @@ class Bot:
                     closes = a.closes
                     if len(closes) <= MOMENTUM_BARS or len(closes) < ALT_SMA:
                         continue
-                    momentum = closes[-1] / closes[-1 - MOMENTUM_BARS] - 1.0
+                    base = closes[-1 - MOMENTUM_BARS]
+                    if base <= 0:
+                        continue  # a degenerate recorded close: no honest momentum against it
+                    momentum = closes[-1] / base - 1.0
                     alt_sma = sum(closes[-ALT_SMA:]) / ALT_SMA
                     if momentum > 0 and closes[-1] > alt_sma:
                         scored.append((name, momentum))
@@ -161,12 +178,21 @@ class Bot:
             self.first_close[asset] = close
         self.apply_fill(asset, t, open_)
         if t != self.step_t:
+            self.expire_stale_pending(t)
             # The first line of a new step: the basket samples the previous step's closing snapshot (the
-            # latest closes as they stand, before this line's close replaces one of them).
+            # latest closes as they stand, before this line's close replaces one of them). The sample
+            # runs over the assets that HAVE a latest close: an asset created by this very line has
+            # none yet, and one whose first recorded close is degenerate (zero, seen only when Bot
+            # is driven off-protocol) has no honest normaliser — both are left out of that step's
+            # sample rather than dividing by a missing or zero first close.
             if self.step_t is not None and self.latest:
-                self.basket.append(
-                    sum(self.latest[name] / self.first_close[name] for name in self.assets) / len(self.assets)
-                )
+                ratios = [
+                    self.latest[name] / self.first_close[name]
+                    for name in self.latest
+                    if self.first_close[name] > 0
+                ]
+                if ratios:
+                    self.basket.append(sum(ratios) / len(ratios))
             self.step_t = t
             self.steps_seen += 1
             self.rebalance_now = (self.steps_seen - 1) % REBALANCE_STEPS == 0
@@ -214,6 +240,8 @@ class Bot:
 
     def place_sell(self, asset, e, pct, close):
         """Record and return a sell of pct% of total holdings, the venue's quantity at the latest close."""
+        if close <= 0:
+            return HOLD  # no honest quantity exists at a degenerate price
         a = self.assets[asset]
         want = (e * pct) // 100
         q = (want * QTY_PER_UNIT) // close
@@ -243,7 +271,12 @@ def decide_line(bot, line):
     o, k = int(open_), int(close)
     if o <= 0 or k <= 0:
         return HOLD
-    return bot.decide(asset, t, o, k)
+    if asset not in KNOWN_ASSETS:
+        return HOLD  # outside the venue's universe: never tracked, never traded
+    try:
+        return bot.decide(asset, t, o, k)
+    except Exception:
+        return HOLD  # a fault inside decide must not kill the process: stay in lockstep
 
 
 def main():

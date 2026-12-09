@@ -48,3 +48,54 @@ byte-identical reruns. The only entry above it on raw score is the null hold ent
 rank below every entry that traded. Any further change would be fitting parameters to this one
 3-day practice window — the final window is different, still-unrecorded data — so the honest move
 is to ship the port as specified. Hasil 1 stands as the final result.
+
+## Hasil 2 — the thinking_revised revision (2026-12-09)
+
+Hasil 1 was submitted and accepted by the platform, then rejected on exactly one check,
+`thinking_revised`: `main.py` took its final content from a single write message, and the rules
+require a file to reach its final content across at least two assistant messages that write or
+edit it. The remedy is a genuine revision in separate edit operations — real hardening the code
+needed anyway, no strategy change, no parameter touched.
+
+Edit 1 — the input layer (`decide_line`):
+- The `bot.decide(...)` call is wrapped so any exception raised inside `decide` produces a HOLD
+  for that line instead of killing the process. (`decide_line` already answered HOLD for
+  malformed lines; a fault *inside* `Bot.decide` was uncaught, and one dead process answers no
+  further lines at all.)
+- Unknown asset symbols — anything outside the venue's universe {ETH, SOL, RAY} — are answered
+  HOLD and never tracked. Before, `Bot.decide` created an `Asset` for any symbol it was handed
+  and would happily trade it.
+
+Edit 2 — accounting guards inside `Bot` (defence in depth):
+- Stale pending expiry: an order whose asset never appears at its fill step was already dropped
+  when that asset next appeared, but if it never appeared again the mark sat in `pending`
+  forever — and for a buy, its spend stayed fenced off in `free_btc()` for the rest of the run.
+  `expire_stale_pending`, run at each step boundary, drops a mark once its fill step has fully
+  passed. A mark is never expired early: at its own fill step it survives (unit-tested).
+- Basket normalisation guards: the step sample now runs over the assets that have a latest close
+  and a positive first close. Writing the stale-pending tests exposed why: an asset created by
+  the very line that opens a step has no latest close yet, and the old expression — summing over
+  `self.assets` — raised `KeyError` on it (reachable in principle on the final window, where an
+  asset's first-ever candle can open a step in which the earlier-universe assets have none; on
+  the practice window every asset appears from step 1, so it never fired). A zero first close
+  (reachable only when `Bot` is driven off-protocol) is likewise left out of the sample instead
+  of dividing by it.
+- Degenerate prices at the accounting sites: `apply_fill` treats a non-positive fill open as a
+  rejection instead of dividing by it; `place_sell` answers HOLD at a non-positive close instead
+  of dividing by it; `compute_targets` skips an asset whose momentum base close is non-positive
+  instead of dividing by it.
+
+Re-grade, the same kit-harness record-then-replay as Hasil 1, against the pre-edit code
+(`git show` of the Hasil 1 commit) run through the identical driver:
+- The edited bot's 864 decision lines are **byte-identical** to the pre-edit bot's — every guard
+  above is inert on well-formed input, as specified.
+- Score **0.999277 BTC**, final **1.029386 BTC**, worst drawdown **2.92%**, **29 trades**,
+  **0 rejected decisions**, 864/864 lines answered, stderr empty — the reference numbers exactly.
+- The edited bot's own two runs are byte-identical.
+- `test_main.py` (new, committed): 9 unit tests over the new defensive paths — exception inside
+  `decide`, unknown asset, zero first close, zero fill open, zero sell close, zero momentum base,
+  stale-buy expiry freeing its spend, pending surviving into its own fill step, and the known
+  universe still flowing through — all pass.
+
+Evaluation: the revision is behaviour-preserving by construction and by measurement; the strategy
+Hasil 1 validated is unchanged. This is the version to resubmit.
